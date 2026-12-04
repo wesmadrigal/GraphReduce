@@ -4,6 +4,13 @@ Notable changes to GraphReduce are documented here. The package build appends
 this file to the README shown on PyPI, and the same notes should be copied into
 the corresponding GitHub Release.
 
+## [1.10.20] - 2026-12-04
+
+- Redshift checkpoints can now store features beyond the 1,600-column limit in
+  a single `SUPER` column named `feature_overflow`. Enable this with
+  `RedshiftNode(..., support_overflow=True)`. Keys stay in ordinary columns,
+  and subsequent joins and sampling can access packed features.
+
 ## [1.10.19] - 2026-11-05
 
 ### Added

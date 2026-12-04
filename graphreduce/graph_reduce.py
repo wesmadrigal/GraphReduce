@@ -1170,6 +1170,9 @@ class GraphReduce(nx.DiGraph):
                 f"{len(relation_key_parts)}"
             )
         if not self.has_edge(parent_node, relation_node):
+            for node, parts in ((parent_node, parent_key_parts), (relation_node, relation_key_parts)):
+                if getattr(node, "support_overflow", False):
+                    node._protect_overflow_keys(parts)
             self.add_edge(
                 parent_node,
                 relation_node,
@@ -1624,7 +1627,21 @@ class GraphReduce(nx.DiGraph):
         duplicate_relation_cols = [
             c for c in relation_samp.columns if c.lower() in parent_cols_lower
         ]
-        if duplicate_relation_cols:
+        pack_parent = getattr(parent_node, "support_overflow", False)
+        if not pack_parent and getattr(relation_node, "_overflow_refs", None):
+            from graphreduce.redshift_overflow import ref_key
+
+            if ref_key(relation_table) in relation_node._overflow_refs:
+                raise ValueError("Joining a packed Redshift checkpoint requires support_overflow=True on the parent")
+        if pack_parent:
+            from graphreduce.redshift_overflow import join_projection
+
+            projection = join_projection(parent_node, relation_node, parent_samp.columns, relation_samp.columns)
+            JOIN_SQL = (
+                f"SELECT {projection} FROM {parent_table} parent "
+                f"LEFT JOIN {relation_table} relation ON {join_predicate}"
+            )
+        elif duplicate_relation_cols:
             logger.info(
                 "removing duplicate columns on join",
                 columns=duplicate_relation_cols,

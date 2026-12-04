@@ -5379,11 +5379,59 @@ class DatabricksNode(SQLNode):
 
 
 class RedshiftNode(SQLNode):
-    def __init__(self, *args, **kwargs):
-        """
-        Constructor.
-        """
+    def __init__(self, *args, support_overflow: bool = False, **kwargs):
+        """Pack features beyond the 1,600-column checkpoint limit when enabled."""
         super().__init__(*args, **kwargs)
+        if not isinstance(support_overflow, bool):
+            raise TypeError("support_overflow must be a boolean")
+        self.support_overflow = support_overflow
+        self._overflow_refs = {}
+        self._overflow_keys = set()
+        if support_overflow:
+            keys = list(key_parts(self.pk)) if self.pk else []
+            keys.extend(k for k in (self.date_key, self.label_field) if k)
+            self._protect_overflow_keys(keys)
+
+    def _protect_overflow_keys(self, keys):
+        self._overflow_keys.update(name.lower() for key in keys
+                                   for name in (key, self.colabbr(key)))
+
+    def get_schema_frame(self):
+        if not self.support_overflow:
+            return super().get_schema_frame()
+        from graphreduce.redshift_overflow import describe
+
+        schema = describe(self, f"SELECT * FROM {self.get_current_ref()}")
+        return pd.DataFrame(columns=[field[0] for field in schema])
+
+    def execute_query(self, qry, ret_df=True, commit=False):
+        if not (self.support_overflow and self._overflow_refs and ret_df):
+            return super().execute_query(qry, ret_df=ret_df, commit=commit)
+        from graphreduce.redshift_overflow import prepare
+
+        qry, _ = prepare(self, qry)
+        return super().execute_query(qry, ret_df=True, commit=commit)
+
+    def get_most_populated_sample(self, n=1000, table=None, columns=None):
+        from_ref = table or self.get_current_ref()
+        if not self._overflow_refs:
+            return super().get_most_populated_sample(n=n, table=table, columns=columns)
+        from graphreduce.redshift_overflow import COLUMN, ref_key, unpack_frame
+
+        packed = self._overflow_refs.get(ref_key(from_ref), {})
+        if packed and columns is None:
+            columns = [c for c in self.get_sample(n=1, table=table).columns if c != COLUMN]
+            columns.extend(packed)
+        sample = super().get_most_populated_sample(n=n, table=table, columns=columns)
+        return unpack_frame(sample, packed)
+
+    def get_non_null_sample(self, column, n=20, table=None):
+        sample = super().get_non_null_sample(column=column, n=n, table=table)
+        if not self._overflow_refs:
+            return sample
+        from graphreduce.redshift_overflow import ref_key, unpack_frame
+
+        return unpack_frame(sample, self._overflow_refs.get(ref_key(table or self.get_current_ref()), {}))
 
     def _clean_refs(self):
         for k, v in self._temp_refs.items():
@@ -5393,17 +5441,22 @@ class RedshiftNode(SQLNode):
                 self._removed_refs.append(v)
                 logger.info(f"dropped {v}")
 
-    def create_temp_view(
-        self,
-        qry: str,
-        view_name: str,
-        dry: bool = False,
-    ) -> str:
-        """
-        Create a view with the results
-        of the query.
-        """
-        # try:
+    def create_temp_view(self, qry: str, view_name: str, dry: bool = False) -> str:
+        if not self.support_overflow or dry:
+            return self._materialize_redshift_checkpoint(qry, view_name, dry=dry)
+        from graphreduce.redshift_overflow import prepare, ref_key
+
+        sql, packed = prepare(self, qry)
+        result = self._materialize_redshift_checkpoint(sql, view_name)
+        if result:
+            key = ref_key(result)
+            if packed:
+                self._overflow_refs[key] = packed
+            else:
+                self._overflow_refs.pop(key, None)
+        return result
+
+    def _materialize_redshift_checkpoint(self, qry, view_name, dry=False):
         self.execute_query(
             f"DROP TABLE IF EXISTS {view_name}", ret_df=False, commit=True
         )
