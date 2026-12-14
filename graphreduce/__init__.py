@@ -8,7 +8,7 @@ from graphreduce.predicates import EqualityPredicate
 from graphreduce.learned_messages import extract_path, pool_messages
 from graphreduce.execution import ExecutionResult
 
-__version__ = '1.10.20'
+__version__ = '1.10.21'
 
 __all__ = [
     "ExecutionResult",

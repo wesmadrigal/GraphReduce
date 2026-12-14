@@ -1749,6 +1749,14 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
                 reduce_key=reduce_key, type_func_map=type_func_map
             )
 
+    def _label_columns(self, columns, reduce_key: KeySpec) -> typing.List[str]:
+        key_columns = {*key_parts(reduce_key), *self.colabbrs(reduce_key)}
+        return [
+            col
+            for col in columns
+            if col.lower().endswith("_label") and col not in key_columns
+        ]
+
     def pandas_auto_features(
         self, reduce_key: KeySpec, type_func_map: dict = {}
     ) -> pd.DataFrame:
@@ -1762,6 +1770,8 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         agg_funcs = {}
         reduce_columns = self.colabbrs(reduce_key)
         reduce_column_names = set(reduce_columns) | set(key_parts(reduce_key))
+        label_columns = self._label_columns(self.df.columns, reduce_key)
+        reduce_column_names.update(label_columns)
 
         ts_data = self.is_ts_data(reduce_key)
         if ts_data:
@@ -1805,6 +1815,8 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
                     agg_funcs[col_new] = pd.NamedAgg(column=col, aggfunc=func)
         if not len(agg_funcs):
             logger.info(f"No aggregations for {self}")
+            if label_columns:
+                return self.prep_for_features()[list(reduce_columns)].drop_duplicates()
             return self.df
 
         grouped = (
@@ -1814,7 +1826,7 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
             .reset_index()
         )
         if not len(grouped):
-            return None
+            return grouped if label_columns else None
         # If we have time-series data take the time
         # since the last event and the cut date.
         if ts_data:
@@ -1905,9 +1917,10 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         definitions.
         """
         agg_funcs = {}
-        reduce_column_names = set(self.colabbrs(reduce_key)) | set(
-            key_parts(reduce_key)
-        )
+        reduce_columns = list(self.colabbrs(reduce_key))
+        reduce_column_names = set(reduce_columns) | set(key_parts(reduce_key))
+        label_columns = self._label_columns(self.df.columns, reduce_key)
+        reduce_column_names.update(label_columns)
         for col, stype in self._stypes.items():
             if col in reduce_column_names:
                 continue
@@ -1916,12 +1929,10 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
                 for func in type_func_map[_type]:
                     col_new = f"{col}_{func}"
                     agg_funcs[col_new] = pd.NamedAgg(column=col, aggfunc=func)
-        return (
-            self.prep_for_features()
-            .groupby(list(self.colabbrs(reduce_key)))
-            .agg(**agg_funcs)
-            .reset_index()
-        )
+        prepared = self.prep_for_features()
+        if not agg_funcs and label_columns:
+            return prepared[reduce_columns].drop_duplicates()
+        return prepared.groupby(reduce_columns).agg(**agg_funcs).reset_index()
 
     def spark_auto_features(
         self,
@@ -1942,6 +1953,8 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
 
         reduce_columns = self.colabbrs(reduce_key)
         reduce_column_names = set(reduce_columns) | set(key_parts(reduce_key))
+        label_columns = self._label_columns(self.df.columns, reduce_key)
+        reduce_column_names.update(label_columns)
         ts_data = self.is_ts_data(reduce_key)
         if ts_data:
             logger.info(f"{self} is time-series data")
@@ -1960,6 +1973,8 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
                         func = "count_distinct"
                     col_new = f"{col}_{func}"
                     agg_funcs.append(getattr(F, func)(F.col(col)).alias(col_new))
+        if not agg_funcs and label_columns:
+            return self.prep_for_features().select(*reduce_columns).distinct()
         grouped = self.prep_for_features().groupby(*reduce_columns).agg(*agg_funcs)
         # If we have time-series data take the time
         # since the last event and the cut date.
@@ -2054,7 +2069,7 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
             and not _column_name_looks_like_categorical_identifier(column)
             and not is_base_cdf_column(column)
             and _propagated_aggregate_function(column) is None
-            and not column.endswith("_label")
+            and not column.lower().endswith("_label")
             and not pd.api.types.is_bool_dtype(sample[column])
             and _sample_has_numeric_values(sample[column])
         ][: min(self.feature_family_max_columns, BASE_CDF_MAX_COLUMNS)]
@@ -2159,6 +2174,8 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         state_categorical_cols: list[str] = []
         reduce_columns = self.colabbrs(reduce_key)
         reduce_column_names = set(reduce_columns) | set(key_parts(reduce_key))
+        label_columns = self._label_columns(table_df_sample.columns, reduce_key)
+        reduce_column_names.update(label_columns)
         # Always need to update this
         # because we never know if
         # the original columns comprise all
@@ -2390,14 +2407,6 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         for col, stype in self._stypes.items():
             sql_col = self.render_identifier(col)
             last_function = _propagated_aggregate_function(col)
-            # Check if it is a label first.
-            if "_label" in col:
-                label_func_map = {
-                    "count": "sum",
-                    "sum": "sum",
-                    "min": "min",
-                    "max": "max",
-                }
             _type = str(stype)
             if _type == "numerical" and _column_name_looks_like_categorical_identifier(
                 col
@@ -3449,10 +3458,16 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
 
         if not len(agg_funcs):
             logger.info(f"No aggregations for {self}")
+            if label_columns:
+                return (self.prep_for_features() or []) + [
+                    sqlop(
+                        optype=SQLOpType.select,
+                        opval=f"DISTINCT {self.key_sql(reduce_key)}",
+                    )
+                ]
             return None
         agg = sqlop(optype=SQLOpType.agg, opval=self.key_sql(reduce_key))
-        # Need the aggregation and time-based filtering.
-        tfilt = self.prep_for_features() if self.prep_for_features() else []
+        tfilt = self.prep_for_features() or []
 
         return tfilt + agg_funcs + [agg]
 
@@ -4753,6 +4768,7 @@ class SQLNode(GraphReduceNode):
         if columns is None:
             preview = self.get_sample(n=1, table=table)
             columns = list(preview.columns)
+        columns = [col for col in columns if not col.lower().endswith("_label")]
         if not columns:
             return self.get_sample(n=n, table=table)
 

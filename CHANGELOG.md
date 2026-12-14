@@ -4,6 +4,16 @@ Notable changes to GraphReduce are documented here. The package build appends
 this file to the README shown on PyPI, and the same notes should be copied into
 the corresponding GitHub Release.
 
+## [1.10.21] - 2026-12-14
+
+### Fixed
+
+- Preserve `_label` columns as they roll up through multiple graph levels,
+  independently of historical feature lookbacks. Counts and sums add, boolean
+  labels use OR, and minimum, maximum, and mean keep their configured operations.
+- Cover depth-two notification interaction labels in pandas and DuckDB, including
+  frozen SQL plan replay and scoring without labels.
+
 ## [1.10.20] - 2026-12-04
 
 - Redshift checkpoints can now store features beyond the 1,600-column limit in

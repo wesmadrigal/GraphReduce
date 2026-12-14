@@ -48,6 +48,20 @@ from graphreduce.models import sqlop
 logger = get_logger("GraphReduce")
 
 
+def _label_rollup_function(operation: typing.Optional[typing.Union[str, typing.Callable]]) -> str:
+    if not isinstance(operation, str):
+        return "max"
+    return {
+        "count": "sum",
+        "sum": "sum",
+        "bool": "max",  # OR for the 0/1 values produced by default_label.
+        "min": "min",
+        "max": "max",
+        "avg": "mean",
+        "mean": "mean",
+    }.get(operation.lower(), "max")
+
+
 def _infer_ts_periods_from_cadence(
     *,
     duration_seconds: typing.Any,
@@ -1264,6 +1278,8 @@ class GraphReduce(nx.DiGraph):
     def _frame_columns(frame: typing.Any) -> typing.Optional[typing.Iterable[str]]:
         """Return backend dataframe column names when available."""
 
+        if isinstance(frame, DAFT_DF_TYPES):
+            return frame.column_names
         if hasattr(frame, "columns"):
             return frame.columns
         if hasattr(frame, "column_names"):
@@ -1547,6 +1563,88 @@ class GraphReduce(nx.DiGraph):
         """Retain compatibility with custom SQL nodes exposing only samples."""
         schema = getattr(node, "get_schema_frame", None)
         return schema() if callable(schema) else node.get_sample()
+
+    def _join_label_frame(self, parent_node, relation_node, label_df):
+        parent_columns = list(self._frame_columns(parent_node.df))
+        columns = parent_columns + [
+            col for col in self._frame_columns(label_df) if col not in parent_columns
+        ]
+        joined = self.join(parent_node, relation_node, relation_df=label_df)
+        if self.compute_layer in (ComputeLayerEnum.spark, ComputeLayerEnum.daft):
+            parent_node.df = joined.select(*columns)
+        else:
+            parent_node.df = joined[columns]
+
+    def _default_label_config(self, node):
+        if node == self.label_node:
+            return self.label_field, self.label_operation
+        return node.label_field, node.label_operation or "count"
+
+    def _roll_up_labels(self, relation_node, reduce_key, label_rollups):
+        labels = relation_node._label_columns(
+            self._frame_columns(relation_node.df), reduce_key
+        )
+        if not labels:
+            return None
+        keys = list(relation_node.colabbrs(reduce_key))
+        functions = {label: label_rollups.get(label, "max") for label in labels}
+        if self.compute_layer == ComputeLayerEnum.spark:
+            return relation_node.df.groupBy(*keys).agg(
+                *(
+                    getattr(F, func)(F.col(col)).alias(col)
+                    for col, func in functions.items()
+                )
+            )
+        if self.compute_layer == ComputeLayerEnum.daft:
+            return relation_node.df.groupby(*keys).agg(
+                *(
+                    getattr(daft.col(col), func)().alias(col)
+                    for col, func in functions.items()
+                )
+            )
+        grouped = relation_node.df.groupby(keys)
+        sum_columns = [col for col, func in functions.items() if func == "sum"]
+        if not sum_columns:
+            return grouped.agg(functions).reset_index()
+        # Keep missing targets null, matching SQL SUM over all-null inputs.
+        summed = grouped[sum_columns].sum(min_count=1).reset_index()
+        other_functions = {col: func for col, func in functions.items() if func != "sum"}
+        if not other_functions:
+            return summed
+        return summed.merge(grouped.agg(other_functions).reset_index(), on=keys)
+
+    def _join_rolled_up_sql_labels(
+        self, parent_node, relation_node, reduce_key, data_ref, labels, label_rollups
+    ):
+        # The source already contains labels from their own time window.
+        ops = [sqlop(optype=SQLOpType.agg, opval=relation_node.key_sql(reduce_key))]
+        for label in labels:
+            column = relation_node.render_identifier(label)
+            function = label_rollups.get(label.lower(), "max")
+            sql_function = "AVG" if function == "mean" else function.upper()
+            ops.append(
+                sqlop(
+                    optype=SQLOpType.aggfunc,
+                    opval=f"{sql_function}({column}) AS {column}",
+                )
+            )
+        sql = relation_node.build_query(ops, data_ref=data_ref)
+        self.sql_ops.append(sql)
+        feature_ref = relation_node._cur_data_ref
+        try:
+            relation_node.create_ref(
+                sql,
+                "roll_up_labels",
+                schema=self._checkpoint_schema,
+                dry=self.dry_run,
+                overwrite=True,
+            )
+            if relation_node._ref_sql:
+                self.sql_ops.append(relation_node._ref_sql)
+                relation_node._ref_sql = None
+            self.join_sql(parent_node, relation_node)
+        finally:
+            relation_node._cur_data_ref = feature_ref
 
     def join_sql(
         self,
@@ -2210,6 +2308,7 @@ class GraphReduce(nx.DiGraph):
         logger.info(
             f"depth-first traversal through the graph from source: {self.parent_node}"
         )
+        label_rollups = {}
         for edge in self.depth_first_generator():
             parent_node = edge[0]
             relation_node = edge[1]
@@ -2227,6 +2326,14 @@ class GraphReduce(nx.DiGraph):
                         f"Skipping date-node edge {relation_node} because GraphReduce was initialized with train=False"
                     )
                 continue
+
+            inherited_labels = []
+            if self.train and edge_data["reduce"] and relation_node._merged:
+                label_source_ref = relation_node.get_current_ref()
+                inherited_labels = relation_node._label_columns(
+                    self._join_schema_frame(relation_node).columns,
+                    edge_data["relation_key"],
+                )
 
             planned_reduce = None
             reduce_method_ops = None
@@ -2365,6 +2472,15 @@ class GraphReduce(nx.DiGraph):
                 parent_node,
                 relation_node,
             )
+            if inherited_labels:
+                self._join_rolled_up_sql_labels(
+                    parent_node,
+                    relation_node,
+                    edge_data["relation_key"],
+                    label_source_ref,
+                    inherited_labels,
+                    label_rollups,
+                )
 
             planned_label = None
             label_method_ops = None
@@ -2405,8 +2521,11 @@ class GraphReduce(nx.DiGraph):
                         schema=self._checkpoint_schema,
                     )
 
+                automatic_label_ops = []
                 # TODO: don't need to reduce if it's 1:1 cardinality.
                 if planned_label:
+                    if planned_label["auto_generated"]:
+                        automatic_label_ops = planned_label["method_ops"]
                     label_sql = relation_node.build_query(
                         planned_label["ops"],
                         data_ref=data_ref,
@@ -2433,21 +2552,22 @@ class GraphReduce(nx.DiGraph):
                         self.sql_ops.append(relation_node._ref_sql)
                         relation_node._ref_sql = None
                 elif self.auto_features and not label_method_ops:
-                    label_ops = self._normalize_sqlop_list(
+                    field, operation = self._default_label_config(relation_node)
+                    automatic_label_ops = self._normalize_sqlop_list(
                         relation_node.default_label(
-                            op=self.label_operation,
-                            field=self.label_field,
+                            op=operation,
+                            field=field,
                             reduce_key=edge_data["relation_key"],
                         )
                     )
                     label_sql = relation_node.build_query(
-                        label_ops,
+                        automatic_label_ops,
                         data_ref=data_ref,
                     )
                     self._record_executed_ops(
                         node=relation_node,
                         method_name="do_labels",
-                        ops=label_ops,
+                        ops=automatic_label_ops,
                         sql=label_sql,
                         auto_generated=True,
                         edge=edge,
@@ -2510,6 +2630,14 @@ class GraphReduce(nx.DiGraph):
                     #        relation_node.do_labels,
                     #        schema=self._checkpoint_schema
                     #        )
+
+                # A frozen plan can use different label settings from the graph.
+                for op in automatic_label_ops:
+                    expression, _, column = op.opval.rpartition(" as ")
+                    column = column.lower()
+                    if column.endswith("_label"):
+                        operation = expression.partition("(")[0].strip()
+                        label_rollups[column] = _label_rollup_function(operation)
 
                 yield self._operation_result(relation_node, "do_labels", edge)
                 logger.info(f"computed labels for {relation_node}")
@@ -2684,6 +2812,7 @@ class GraphReduce(nx.DiGraph):
         logger.info(
             f"depth-first traversal through the graph from source: {self.parent_node}"
         )
+        label_rollups = {}
         for edge in self.depth_first_generator():
             parent_node = edge[0]
             relation_node = edge[1]
@@ -2759,6 +2888,13 @@ class GraphReduce(nx.DiGraph):
             # Update the parent dataframe.
             parent_node.df = joined_df
 
+            if self.train and edge_data["reduce"] and relation_node._merged:
+                inherited_labels = self._roll_up_labels(
+                    relation_node, edge_data["relation_key"], label_rollups
+                )
+                if inherited_labels is not None:
+                    self._join_label_frame(parent_node, relation_node, inherited_labels)
+
             # Target variables.
             if (
                 self.train
@@ -2771,20 +2907,15 @@ class GraphReduce(nx.DiGraph):
                 logger.info(f"Had label node {self.label_node}")
                 # Automatic label generation.
                 if isinstance(relation_node, DynamicNode):
-                    if self.label_node == relation_node:
-                        label_df = relation_node.default_label(
-                            op=self.label_operation,
-                            field=self.label_field,
-                            reduce_key=edge_data["relation_key"],
-                        )
-                    elif relation_node.label_field is not None:
-                        label_df = relation_node.default_label(
-                            op=relation_node.label_operation
-                            if relation_node.label_operation
-                            else "count",
-                            field=relation_node.label_field,
-                            reduce_key=edge_data["relation_key"],
-                        )
+                    field, operation = self._default_label_config(relation_node)
+                    label_df = relation_node.default_label(
+                        op=operation,
+                        field=field,
+                        reduce_key=edge_data["relation_key"],
+                    )
+                    label_rollups[relation_node.colabbr(field + "_label")] = (
+                        _label_rollup_function(operation)
+                    )
                 # There should be an implementation of `do_labels`
                 # when the instance is a `GraphReduceNode`.
                 elif isinstance(relation_node, GraphReduceNode):
@@ -2792,11 +2923,8 @@ class GraphReduce(nx.DiGraph):
 
                 yield ExecutionResult(relation_node, "do_labels", label_df, edge)
                 logger.info(f"computed labels for {relation_node}")
-                if label_df.__class__.__name__ != "NoneType":
-                    joined_with_labels = self.join(
-                        parent_node, relation_node, relation_df=label_df
-                    )
-                    parent_node.df = joined_with_labels
+                if label_df is not None:
+                    self._join_label_frame(parent_node, relation_node, label_df)
 
             # post-join annotations (if any)
             parent_node.do_post_join_annotate()

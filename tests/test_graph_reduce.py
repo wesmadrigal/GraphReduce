@@ -3353,6 +3353,96 @@ def test_duckdb_graph_reduce():
     con.close()
 
 
+@pytest.mark.parametrize("layer", [ComputeLayerEnum.pandas, ComputeLayerEnum.duckdb])
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        ("count", {1: 5, 2: 4}),
+        ("sum", {1: 5055, 2: 4062}),
+        ("bool", {1: 1, 2: 1}),
+        ("min", {1: 1009, 2: 1014}),
+        ("max", {1: 1013, 2: 1017}),
+        ("mean", {1: (1009.5 + 1011.5 + 1013) / 3, 2: 1015.5}),
+    ],
+)
+def test_depth_two_notification_labels_roll_up_to_customer(layer, operation, expected):
+    label_operation = (
+        "avg" if layer == ComputeLayerEnum.duckdb and operation == "mean" else operation
+    )
+
+    def run_graph(conn, train=True, plan=None, op=label_operation):
+        def make_node(table, prefix, date_key=None):
+            path = os.path.join(data_path, f"{table}.csv")
+            kwargs = dict(prefix=prefix, pk="id", date_key=date_key)
+            if conn is not None:
+                columns = pd.read_csv(path, nrows=0).columns.tolist()
+                return DuckdbNode(
+                    fpath=f"'{path}'", table_name=table, columns=columns, **kwargs
+                )
+            return DynamicNode(fpath=path, fmt="csv", **kwargs)
+
+        cust = make_node("cust", "cust")
+        notifications = make_node("notifications", "notif", "ts")
+        interactions = make_node("notification_interactions", "ni", "ts")
+        orders = make_node("orders", "ord", "ts")
+        products = make_node("order_products", "op")
+        gr = GraphReduce(
+            name="depth_two_labels",
+            parent_node=cust,
+            cut_date=datetime.datetime(2023, 5, 8),
+            compute_period_val=365,
+            compute_period_unit=PeriodUnit.day,
+            auto_features=True,
+            label_node=interactions,
+            label_field="id",
+            label_operation=op,
+            label_period_val=30,
+            label_period_unit=PeriodUnit.day,
+            compute_layer=layer,
+            sql_client=conn,
+            train=train,
+        )
+        gr.add_nodes_from([cust, notifications, interactions, orders, products])
+        gr.add_entity_edge(cust, notifications, "id", "customer_id", reduce=True)
+        gr.add_entity_edge(
+            notifications, interactions, "id", "notification_id", reduce=True
+        )
+        gr.add_entity_edge(cust, orders, "id", "customer_id", reduce=True)
+        gr.add_entity_edge(orders, products, "id", "order_id", reduce=True)
+
+        if conn is None:
+            gr.do_transformations()
+            result = cust.df
+        else:
+            if plan is not None:
+                gr.apply_execution_plan(plan)
+            gr.do_transformations_sql()
+            result = conn.table(cust.get_current_ref()).df()
+        return result.set_index("cust_id").sort_index(), gr.freeze_execution_plan()
+
+    if layer == ComputeLayerEnum.duckdb:
+        with duckdb.connect() as conn:
+            result, plan = run_graph(conn)
+        with duckdb.connect() as conn:
+            replay, _ = run_graph(conn, plan=plan, op="max")
+        pd.testing.assert_frame_equal(result, replay)
+        with duckdb.connect() as conn:
+            scoring, _ = run_graph(conn, train=False, plan=plan)
+    else:
+        result, _ = run_graph(None)
+        scoring, _ = run_graph(None, train=False)
+
+    label = "ni_id_label"
+    assert [col for col in result if col.startswith(label)] == [label]
+    assert result.index.tolist() == [1, 2, 3, 4]
+    # Customer 1 has 2, 2 and 1 interactions across three future notifications.
+    # Customer 2 has one interaction each across four historical notifications.
+    assert result[label].dropna().to_dict() == pytest.approx(expected)
+    # The May 8 feature cutoff still applies to the notification counts.
+    assert result.loc[[1, 2], "notif_id_count"].to_dict() == {1: 3, 2: 6}
+    pd.testing.assert_frame_equal(result.drop(columns=label), scoring)
+
+
 def test_date_node_propagates_through_undated_intermediate_sql_node():
     con = duckdb.connect()
     cut_date = datetime.datetime(2023, 5, 1)
