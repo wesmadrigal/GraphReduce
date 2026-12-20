@@ -46,6 +46,11 @@ to preserve requests with no visible observations.
   are unsupported. A keyed self-link is supported.
 - `profile_payload` and `limit_payload` bound wide payloads using visible
   values. An unresolved tie at the boundary drops the tied fields.
+  If the ranked fields omit an entire varying role, GraphReduce shares
+  available slots across keys, booleans, integers, continuous values and
+  text. Selected foreign keys keep their slots. A newly admitted text field
+  trades positive length count and rate for distinct count and rate in the
+  direct reduction. The same field limits apply across training and refit.
   `request_propagation` carries values over bounded paths and supports
   as-of memberships. `request_events`, `request_features`,
   `request_payloads` and `request_families` bind reusable event projections.

@@ -4,6 +4,16 @@ Notable changes to GraphReduce are documented here. The package build appends
 this file to the README shown on PyPI, and the same notes should be copied into
 the corresponding GitHub Release.
 
+## Unreleased
+
+- Add point-in-time request reductions, propagation, event timing, rates and
+  relationship summaries for masked graph queries. Install the
+  `point-in-time` extra for the DuckDB implementation.
+- Rank fields with a bounded training profile. If the field limit would
+  exclude a whole informative role, share the available slots across roles
+  while retaining selected keys. Newly selected text fields use distinct
+  counts and rates in place of positive length counts and rates.
+
 ## [1.10.21] - 2026-12-14
 
 ### Fixed

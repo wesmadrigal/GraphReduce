@@ -129,3 +129,57 @@ def test_do_not_redistribute_when_all_roles_are_already_represented():
     )
     t.field_scores = profile_payload(t, data)
     assert limit_payload(t, list(data), 4) == sorted(data, key=t.field_scores.get)[:4]
+
+
+def test_missing_roles_share_the_budget_and_skip_constants():
+    from graphreduce.request_graph import limit_payload
+
+    x = pd.DataFrame({f"v{i}": [i, i + 1, i + 2, i + 3] for i in range(9)})
+    for i in range(4):
+        x[f"s{i}"] = [str(i), None, "b", "d"]
+    x["flag"] = [True, False, None, True]
+    x["constant"] = [0.1] * len(x)
+    t = Relation(
+        "t", "data", pa.Schema.from_pandas(x, preserve_index=False), "pk", {}, None
+    )
+    t.field_scores = profile_payload(t, x)
+    selected = limit_payload(t, list(x), 8)
+    assert len(selected) == 8
+    assert "flag" in selected and "constant" not in selected
+    assert any(c.startswith("s") for c in selected)
+    assert limit_payload(t, list(reversed(x.columns)), 8) == selected
+    assert len(limit_payload(t, list(x), 2)) == 2
+    assert limit_payload(t, list(x), 0) == []
+
+
+def test_direct_text_coverage_preserves_actual_reduction_width():
+    import duckdb
+
+    x = pd.DataFrame({f"v{i}": [i, i + 1, i + 2, i + 3] for i in range(9)})
+    x = x.assign(
+        owner=1, at=pd.date_range("2020-01-01", periods=4), name=["a", None, "b", "a"]
+    )
+    t = Relation(
+        "activity",
+        "activity",
+        pa.Schema.from_pandas(x, preserve_index=False),
+        None,
+        {"owner": "people"},
+        "at",
+    )
+    t.field_scores = profile_payload(t, x)
+    graph = RequestGraph()
+    graph.n, graph.days = 1, 7
+    graph.dense = {"activity": None}
+    with duckdb.connect() as con:
+        graph.con = con
+        con.register("activity", pa.Table.from_pandas(x.assign(__kr_ready=0)))
+        con.execute(
+            "create table q as select 0 rid, 1 entity, epoch_ns(timestamp '2020-01-06') cut"
+        )
+        mixed = graph.reduce(t, "owner", None)
+        del t.field_scores["name"]
+        numeric = graph.reduce(t, "owner", None)
+    assert mixed.shape == numeric.shape
+    assert any(k.endswith("_uniq") for k in mixed)
+    assert not any(k.endswith("_uniq") for k in numeric)

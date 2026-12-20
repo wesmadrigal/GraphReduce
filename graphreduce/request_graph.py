@@ -99,7 +99,7 @@ def _role(table, name):
     return "text"
 
 
-def limit_payload(table, candidates, limit):
+def limit_payload(table, candidates, limit, *, cover_roles=True):
     """Bound a field set without choosing a winner by column name.
 
     The caller can provide a training profile. Exclude an unresolved tie at
@@ -110,14 +110,19 @@ def limit_payload(table, candidates, limit):
     scores = getattr(table, "field_scores", None)
     if scores is None:
         raise ValueError("Over-budget relation requires a visible field profile")
-    # Protect well-supported fields when all informative roles already
-    # have a representative. Share width only when a whole role is missing.
     roles = {c: _role(table, c) for c in candidates if c in scores}
     fields = sorted(roles, key=lambda c: (scores[c], roles[c]))
+    # A tie at the original cutoff cannot create new slots for other roles.
+    if 0 < limit < len(fields) and scores[fields[limit - 1]] == scores[fields[limit]]:
+        limit = sum(scores[c] < scores[fields[limit]] for c in fields[:limit])
     varying = [c for c in fields if scores[c][0] < 0]
     chosen = set(fields[:limit])
-    if set(map(roles.get, varying)) - set(map(roles.get, chosen)):
-        chosen = set(balanced(varying, limit, group=roles.get))
+    if cover_roles and set(map(roles.get, varying)) - set(map(roles.get, chosen)):
+        # Preserve cheap key summaries. Replacing one with a scalar could
+        # increase output width even if the number of source fields stays fixed.
+        keys = {c for c in chosen if roles[c] == "key"}
+        pool = [c for c in varying if c not in keys]
+        chosen = keys.union(balanced(pool, limit - len(keys), group=roles.get))
     # Exclude partial ties without relying on column order or spelling.
     omitted = {(scores[c], roles[c]) for c in fields if c not in chosen}
     return [c for c in fields if c in chosen and (scores[c], roles[c]) not in omitted]
@@ -311,13 +316,14 @@ class RequestGraph:
                             yield child, cfk, (node, fk)
 
     @staticmethod
-    def direct_payload(child, fk):
+    def direct_payload(child, fk, *, cover_roles=True):
         names = [
             f.name
             for f in child.schema
             if f.name not in (child.pk, fk, child.clock, "index", "__index_level_0__")
         ]
-        return [child.schema.field(name) for name in limit_payload(child, names, 8)]
+        selected = limit_payload(child, names, 8, cover_roles=cover_roles)
+        return [child.schema.field(name) for name in selected]
 
     def reduce(self, child, fk, via):
         self.build(child)
@@ -358,6 +364,9 @@ class RequestGraph:
             )
             aggs["recent"] = f"count(*) FILTER (WHERE age<={self.days})"
         if child.clock:
+            original = {
+                f.name for f in self.direct_payload(child, fk, cover_roles=False)
+            }
             for n, f in enumerate(self.direct_payload(child, fk)):
                 name = f.name
                 val, key = "a." + col(name), f"v{n}"
@@ -368,7 +377,8 @@ class RequestGraph:
                         f"count(distinct {key}) FILTER (WHERE age<={self.days})"
                     )
                     continue
-                if pa.types.is_string(f.type) or pa.types.is_large_string(f.type):
+                text = pa.types.is_string(f.type) or pa.types.is_large_string(f.type)
+                if text:
                     source.append(f"length({val}) AS {key}")
                     source.append(f"hash({val}) AS h{n}")
                     aggs[key + "_uniq"] = f"count(distinct h{n})"
@@ -382,7 +392,10 @@ class RequestGraph:
                     continue
                 for func in ("avg", "max", "min", "stddev_pop", "sum", "count"):
                     aggs[f"{key}_{func}"] = f"{func}({key})"
-                aggs[key + "_pos"] = f"count(*) FILTER (WHERE {key}>0)"
+                # Newly admitted text uses distinct count and rate in place
+                # of positive length count and rate. Keep the numeric width.
+                if not text or name in original:
+                    aggs[key + "_pos"] = f"count(*) FILTER (WHERE {key}>0)"
                 aggs[key + "_age"] = f"min(age) FILTER (WHERE {key}>0)"
                 aggs[key + "_latest"] = f"avg({key}) FILTER (WHERE age<=1)"
                 aggs[key + "_mean"] = f"avg({key}) FILTER (WHERE age<={self.days})"
