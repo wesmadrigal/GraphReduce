@@ -37,6 +37,7 @@ def enrich_neighbors(
     """
     from .enum import ComputeLayerEnum, PeriodUnit
     from .graph_reduce import GraphReduce
+    from .learned_messages import _message_source
     from .node import DuckdbNode
 
     def parts(key):
@@ -92,13 +93,13 @@ def enrich_neighbors(
                 .drop_duplicates()
                 .rename(columns=dict(zip(metadata, root_keys)))
             )
-            con.register("neighbor_ids", ids)
+            con.register("neighbor_ids", _message_source(ids))
             nodes, views, excluded, origins = {}, {}, set(), {}
             for index, name in enumerate(selected):
                 table = tables[name]
                 source = f"context_source_{index}"
                 view = f"context_view_{index}"
-                con.register(source, table.source)
+                con.register(source, _message_source(table.source))
                 date_filter = (
                     f"AND s.{q(table.date)} < TIMESTAMP '{cutoff_sql}'"
                     if table.date

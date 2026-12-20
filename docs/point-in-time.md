@@ -1,0 +1,62 @@
+# Point-in-time relational features
+
+Install the DuckDB and Arrow dependencies with `python -m pip install ".[point-in-time]"`.
+A request identifies an entity at a particular forecast time. Different requests
+for the same entity can see different observations. GraphReduce computes the
+features. The caller chooses training examples, validation periods and learners.
+
+## Compile a frozen projection
+
+`fit_request_reduction` compiles the existing conditional, state, sequence and
+temporal SQL families against a historical sample. Each aligned row carries an
+integer request ID, event timestamp, forecast cutoff and zero or more measures.
+Use only data already available at the fitting cutoff to choose the projection.
+
+```python
+import duckdb
+import pandas as pd
+from graphreduce.request_reduction import fit_request_reduction
+
+past = pd.DataFrame({
+    "e_rid": range(20),
+    "e_clock": pd.date_range("2025-01-01", periods=20),
+    "q_cut": pd.Timestamp("2025-01-28"),
+    "e_v0": [float(i) for i in range(20)],
+})
+with duckdb.connect() as db:
+    plan = fit_request_reduction(db, past, periods=[3, 14], history_days=30)
+    later = past.assign(e_rid=42, q_cut=pd.Timestamp("2025-02-01"))
+    db.register("available_events", later)
+    result = db.sql(plan.sql("SELECT * FROM available_events")).df()
+    assert list(result.columns) == ["rid", *plan.columns]
+```
+
+The SQL argument must come from trusted code. The caller enforces link,
+ancestor and publication times before passing rows to this function. The
+reduction applies its own event clock and history window. Reuse the plan
+when transforming later requests. Left join on the original request list
+to preserve requests with no visible observations.
+
+## Graph and feature APIs
+
+- `request_graph.Relation` describes a table, its key, parents and clock.
+  A `RequestGraph` adapter binds a DuckDB connection, relation map, raw
+  views and aligned request IDs. It computes ancestor availability, direct
+  and two-hop reductions, and batches large requests. Cycles across tables
+  are unsupported. A keyed self-link is supported.
+- `profile_payload` and `limit_payload` bound wide payloads using visible
+  values. An unresolved tie at the boundary drops the tied fields.
+  `request_propagation` carries values over bounded paths and supports
+  as-of memberships. `request_events`, `request_features`,
+  `request_payloads` and `request_families` bind reusable event projections.
+- `request_time`, `recurrence`, `event_tempo`, `activity_runs` and
+  `interaction_history` describe timing and activity. `source_annotation`
+  supplies text projections. `request_relationships` discovers and freezes
+  ordered contexts using `relationship_state`.
+- `base_rates` and `base_reliability` estimate exposure and support.
+  `request_rates` aligns peer rates with the original request IDs. The
+  graph caller supplies released labels and their availability times.
+  Sampling output requests must preserve this complete history.
+
+See `tests/test_request_reduction.py`, `tests/test_request_payload_budget.py`
+and `tests/test_request_time.py` for cutoff, schema and field-budget checks.

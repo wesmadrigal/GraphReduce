@@ -65,6 +65,7 @@ from graphreduce.feature_schema import (
     profile_feature_schema,
 )
 from graphreduce.predicates import EqualityPredicate
+from graphreduce.base_rates import MAX_RATE_COLUMNS, base_rate_expressions, base_rate_pairs
 from graphreduce.base_distribution import (
     BASE_CDF_MAX_COLUMNS,
     BASE_CDF_MAX_FIT_ROWS,
@@ -1200,6 +1201,7 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         cutoff_boundary: str = "strict",
         execution_namespace: typing.Optional[str] = None,
         base_distribution_features: bool = True,
+        base_rate_features: bool = False,
     ):
         """
         Constructor
@@ -1306,6 +1308,7 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
             )
         self.feature_families = tuple(dict.fromkeys(feature_families))
         self.base_distribution_features = bool(base_distribution_features)
+        self.base_rate_features = bool(base_rate_features)
         self.annotation_expressions = annotation_expressions or {}
         self.annotation_expressions_only = annotation_expressions_only
         self.context_keys = tuple(context_keys or ())
@@ -1702,8 +1705,18 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         ]:
             sample_df = self.get_inference_sample()
             distribution_sample = None
-            if self.base_distribution_features and "base" in self.feature_families:
-                columns = self._base_distribution_columns(sample_df, reduce_key)
+            if "base" in self.feature_families:
+                columns = (
+                    self._base_distribution_columns(sample_df, reduce_key)
+                    if self.base_distribution_features
+                    else []
+                )
+                if self.base_rate_features:
+                    columns = list(
+                        dict.fromkeys(
+                            [*columns, *self._base_rate_columns(sample_df, reduce_key)]
+                        )
+                    )
                 if columns:
                     distribution_sample = self.get_base_distribution_sample(
                         columns, source_columns=sample_df.columns
@@ -2074,6 +2087,42 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
             and _sample_has_numeric_values(sample[column])
         ][: min(self.feature_family_max_columns, BASE_CDF_MAX_COLUMNS)]
 
+    def _base_rate_columns(self, sample, reduce_key):
+        """Raw numeric payloads only. Never feed a propagated rate into a new pair."""
+        excluded = set(getattr(self, "_rate_structural", ()))
+        for key in (
+            reduce_key,
+            self.pk,
+            self.date_key,
+            self.label_field,
+            *self.context_keys,
+        ):
+            if key:
+                excluded.update(key_parts(key))
+        excluded.update(self.colabbr(c) for c in list(excluded))
+        manifest = self.feature_manifest
+        if manifest is not None:
+            allowed = {
+                self.colabbr(c.name)
+                for c in manifest.columns
+                if c.model_feature and c.role.value == "numerical"
+            }
+        return sorted(
+            c
+            for c in sample.columns
+            if c not in excluded
+            and (manifest is None or self.colabbr(c) in allowed)
+            and not self._is_identifier(c)
+            and not _column_name_looks_like_categorical_identifier(c)
+            and not _is_auto_annotated_feature_col(c)
+            and _propagated_aggregate_function(c) is None
+            and "__rate_" not in c
+            and "__cdf_" not in c
+            and "_label" not in c.lower()
+            and pd.api.types.is_numeric_dtype(sample[c])
+            and not pd.api.types.is_bool_dtype(sample[c])
+        )[: min(MAX_RATE_COLUMNS, self.feature_family_max_columns)]
+
     def sql_auto_features(
         self,
         table_df_sample: typing.Union[pd.DataFrame, dd.DataFrame],
@@ -2081,10 +2130,14 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         type_func_map: dict = {},
         feature_families: typing.Optional[typing.Sequence[str]] = None,
         distribution_sample: typing.Optional[pd.DataFrame] = None,
+        *,
+        time_series: typing.Optional[bool] = None,
     ) -> typing.List[sqlop]:
         """
-        SQL dialect implementation of automated
-        feature engineering.
+        SQL dialect implementation of automated feature engineering.
+
+        Explicitly timed request batches can declare time_series=True.
+        The default infers repeated measurements from the current relation.
 
         At the moment we're just using `pandas` inferred
         data types for these operations.  This is an
@@ -2185,7 +2238,9 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
         # Physical types.
         ptypes = {col: str(t) for col, t in table_df_sample.dtypes.to_dict().items()}
 
-        ts_data = self.is_ts_data(reduce_key)
+        if time_series is True and not self.date_key:
+            raise ValueError("A declared time series requires a date key")
+        ts_data = self.is_ts_data(reduce_key) if time_series is None else time_series
         if {"base", "temporal"}.intersection(families):
             # Primary keys are normally unique per child row, so their distinct
             # counts and repeat ratios merely restate the row count.  Other
@@ -2915,7 +2970,9 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
             lifetime_count = "COUNT(*)"
             for period in self.ts_periods:
                 if hasattr(self, "date_node") and self.date_node:
-                    threshold = self._date_subtract_days(ref_col, period)
+                    # Compare each event to the row's cutoff inside SUM.
+                    # ref_col is already aggregated for the recency expression.
+                    threshold = self._date_subtract_days(ref_ts, period)
                 else:
                     threshold = f"'{self.cut_date - datetime.timedelta(days=period)}'"
                 count_expr = (
@@ -3454,6 +3511,32 @@ class GraphReduceNode(metaclass=abc.ABCMeta):
                     ),
                     family="base",
                     column=col,
+                )
+
+        if "base" in families and self.base_rate_features:
+            calibration = (
+                table_df_sample if distribution_sample is None else distribution_sample
+            )
+            columns = self._base_rate_columns(table_df_sample, reduce_key)
+            for value, exposure in base_rate_pairs(
+                calibration[[c for c in columns if c in calibration]]
+            ):
+                expressions = base_rate_expressions(
+                    self.render_identifier(value),
+                    self.render_identifier(exposure),
+                    duckdb=self.compute_layer == ComputeLayerEnum.duckdb,
+                )
+                append_source_ops(
+                    (
+                        sqlop(
+                            optype=SQLOpType.aggfunc,
+                            opval=f"{expression} as "
+                            f"{self.render_identifier(f'{value}__rate_{exposure}_{suffix}')}",
+                        )
+                        for suffix, expression in expressions
+                    ),
+                    family="base",
+                    column=value,
                 )
 
         if not len(agg_funcs):

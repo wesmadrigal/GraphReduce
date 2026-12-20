@@ -17,6 +17,7 @@ from graphreduce.base_distribution import (
 )
 from graphreduce.enum import ComputeLayerEnum, PeriodUnit, SQLOpType
 from graphreduce.graph_reduce import GraphReduce
+from graphreduce.learned_messages import _message_source
 from graphreduce.node import DuckdbNode, SQLNode
 
 
@@ -25,7 +26,7 @@ def node_for(frame, connection, **kwargs):
     if sqlite:
         frame.to_sql("events", connection, index=False, if_exists="replace")
     else:
-        connection.register("events", frame)
+        connection.register("events", _message_source(frame))
     node = (SQLNode if sqlite else DuckdbNode)(
         fpath="events",
         prefix="evt",
@@ -71,15 +72,17 @@ def test_cdf_distinguishes_equal_moments_and_handles_missingness(backend):
     try:
         node = node_for(frame, conn)
         ops = operations(node)
-        result = node.execute_query(node.build_query(ops)).set_index("evt_entity").sort_index()
+        result = node.execute_query(node.build_query(ops)).set_index("evt_entity")
         sketches = [c for c in result if "__cdf_q" in c]
         assert sketches and len(sketches) <= 7
         assert (result.loc[1, sketches] != result.loc[2, sketches]).any()
         assert result.loc[3, "evt_value__cdf_coverage_avg"] == pytest.approx(2 / 5)
         assert result.loc[4, "evt_value__cdf_coverage_avg"] == 0
         assert result.loc[4, sketches].isna().all()
-        assert result.loc[1:3, sketches].ge(0).all().all()
-        assert result.loc[1:3, sketches].le(1).all().all()
+        # GROUP BY does not guarantee row order. Entity 4 is intentionally missing.
+        observed = result.loc[[1, 2, 3], sketches]
+        assert observed.ge(0).all().all()
+        assert observed.le(1).all().all()
     finally:
         conn.close()
 
@@ -238,7 +241,9 @@ def test_calibration_per_example_cutoffs_and_keyless_ties_are_deterministic():
         first = node.get_base_distribution_sample(
             ["evt_value"], source_columns=frame.columns
         )
-        conn.register("events", frame.iloc[::-1].reset_index(drop=True))
+        # pandas 3 reset_index may retain negative strides unsupported by DuckDB 1.2.
+        reversed_rows = frame.iloc[::-1].reset_index(drop=True).copy()
+        conn.register("events", _message_source(reversed_rows))
         second = node.get_base_distribution_sample(
             ["evt_value"], source_columns=frame.columns
         )

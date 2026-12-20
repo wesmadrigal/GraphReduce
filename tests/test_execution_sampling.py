@@ -8,6 +8,7 @@ from dask import dataframe as dd
 from graphreduce.enum import ComputeLayerEnum, SQLOpType
 from graphreduce.graph_reduce import GraphReduce
 from graphreduce.models import sqlop
+from graphreduce.learned_messages import _message_source
 from graphreduce.node import DuckdbNode, DynamicNode, SQLNode
 
 
@@ -112,7 +113,7 @@ def make_graph(backend, frames=None, sample_size=None):
         kwargs = dict(prefix=prefix, pk="id", compute_layer=layer)
         if connection:
             if backend == "duckdb":
-                connection.register("input_frame", frame)
+                connection.register("input_frame", _message_source(frame))
                 connection.sql(
                     f"CREATE TABLE {prefix}_source AS SELECT * FROM input_frame"
                 )

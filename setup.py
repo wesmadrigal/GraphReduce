@@ -15,7 +15,7 @@ if __name__ == "__main__":
 
     setuptools.setup(
         name="graphreduce",
-        version = "1.10.21",
+        version = "1.10.25.dev0",
         url="https://github.com/wesmadrigal/graphreduce",
         #packages=["graphreduce"],
         packages=setuptools.find_packages(
@@ -41,6 +41,12 @@ if __name__ == "__main__":
             "pydantic",
             ],
         extras_require={
+            "point-in-time": [
+                "duckdb==1.2.2",
+                "pyarrow>=20",
+                "scipy>=1.10,<2",
+                "scikit-learn>=1.4,<2",
+            ],
             "duckdb": [
                 "duckdb==1.2.2",
             ],
