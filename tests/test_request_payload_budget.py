@@ -73,3 +73,59 @@ def test_boundary_tie_abstains_and_missing_profile_is_explicit():
         limit_payload(t, list(x), 1)
     t.field_scores = profile_payload(t, x)
     assert limit_payload(t, list(x), 1) == []
+
+
+def test_complementary_payload_survives_many_dense_integer_fields():
+    from graphreduce.request_graph import limit_payload
+
+    data = pd.DataFrame({f"n{i}": [i, i + 1, i + 2, i + 3] for i in range(20)})
+    data = data.assign(
+        scale=[0.25, None, 0.5, None],
+        summary=["a", "bc", None, "d"],
+        category=[1, 2, 1, 2],
+        outcome=[True, False, True, True],
+    )
+
+    def select(x, parent):
+        t = Relation(
+            "t",
+            "observations",
+            pa.Schema.from_pandas(x, preserve_index=False),
+            "pk",
+            {parent: "objects"},
+            None,
+        )
+        t.field_scores = profile_payload(t, x)
+        return limit_payload(t, list(x), 6)
+
+    chosen = select(data, "category")
+    assert len(chosen) == 6
+    assert {"scale", "summary", "category", "outcome"} <= set(chosen)
+    names = {n: f"field{i}" for i, n in enumerate(reversed(data.columns))}
+    changed = data.rename(columns=names).iloc[:, ::-1]
+    assert select(changed, names["category"]) == [names[c] for c in chosen]
+
+
+def test_do_not_redistribute_when_all_roles_are_already_represented():
+    from graphreduce.request_graph import limit_payload
+
+    data = pd.DataFrame(
+        {
+            "a": [1, 2, 3, 4],
+            "b": [2, 1, 2, 1],
+            "c": [4, 3, 2, 1],
+            "d": [0.25, 0.5, 0.75, 0.25],
+            "e": [None, 0.1, None, 0.2],
+            "constant": ["x"] * 4,
+        }
+    )
+    t = Relation(
+        "s",
+        "observations",
+        pa.Schema.from_pandas(data, preserve_index=False),
+        "pk",
+        {},
+        None,
+    )
+    t.field_scores = profile_payload(t, data)
+    assert limit_payload(t, list(data), 4) == sorted(data, key=t.field_scores.get)[:4]

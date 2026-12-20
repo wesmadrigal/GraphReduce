@@ -7,10 +7,9 @@ origins. Only the selected projections are replayed on the outer graph.
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from itertools import zip_longest
 
 from . import request_propagation as fp
-from .request_graph import DAY, col
+from .request_graph import DAY, balanced, col
 
 
 def library():
@@ -48,18 +47,7 @@ class Projection:
 
 
 def _balanced(items, limit):
-    """Share a fixed width across paths before adding more per path."""
-    queues = defaultdict(list)
-    for item in items:
-        queues[(item.edge, item.route, item.table, item.key)].append(item)
-    left = limit
-    for batch in zip_longest(*queues.values()):
-        for spec in batch:
-            if not left:
-                return
-            if spec is not None:
-                yield spec
-                left -= 1
+    return balanced(items, limit, group=lambda x: (x.edge, x.route, x.table, x.key))
 
 
 def _numeric(table, skip, limit):

@@ -6,7 +6,9 @@ request relation and choosing training/evaluation rows belong to the caller.
 There is no learner or benchmark dependency.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
+from itertools import zip_longest
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -69,6 +71,34 @@ def profile_payload(table, sample):
     return scores
 
 
+def balanced(items, limit, *, group):
+    """Share a fixed width across groups, retaining the order within each group."""
+    queues = defaultdict(list)
+    for item in items:
+        queues[group(item)].append(item)
+    left = limit
+    for batch in zip_longest(*queues.values()):
+        for spec in batch:
+            if not left:
+                return
+            if spec is not None:
+                yield spec
+                left -= 1
+
+
+def _role(table, name):
+    if name in table.parents:
+        return "key"
+    dtype = table.schema.field(name).type
+    if pa.types.is_boolean(dtype):
+        return "boolean"
+    if pa.types.is_integer(dtype):
+        return "integer"
+    if pa.types.is_floating(dtype) or pa.types.is_decimal(dtype):
+        return "continuous"
+    return "text"
+
+
 def limit_payload(table, candidates, limit):
     """Bound a field set without choosing a winner by column name.
 
@@ -80,10 +110,17 @@ def limit_payload(table, candidates, limit):
     scores = getattr(table, "field_scores", None)
     if scores is None:
         raise ValueError("Over-budget relation requires a visible field profile")
-    fields = sorted((c for c in candidates if c in scores), key=scores.get)
-    if len(fields) > limit and scores[fields[limit - 1]] == scores[fields[limit]]:
-        return [c for c in fields[:limit] if scores[c] < scores[fields[limit]]]
-    return fields[:limit]
+    # Protect well-supported fields when all informative roles already
+    # have a representative. Share width only when a whole role is missing.
+    roles = {c: _role(table, c) for c in candidates if c in scores}
+    fields = sorted(roles, key=lambda c: (scores[c], roles[c]))
+    varying = [c for c in fields if scores[c][0] < 0]
+    chosen = set(fields[:limit])
+    if set(map(roles.get, varying)) - set(map(roles.get, chosen)):
+        chosen = set(balanced(varying, limit, group=roles.get))
+    # Exclude partial ties without relying on column order or spelling.
+    omitted = {(scores[c], roles[c]) for c in fields if c not in chosen}
+    return [c for c in fields if c in chosen and (scores[c], roles[c]) not in omitted]
 
 
 class RequestGraph:
