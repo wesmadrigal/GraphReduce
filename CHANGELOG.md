@@ -4,7 +4,7 @@ Notable changes to GraphReduce are documented here. The package build appends
 this file to the README shown on PyPI, and the same notes should be copied into
 the corresponding GitHub Release.
 
-## Unreleased
+## [1.10.25] - Unreleased
 
 - Add point-in-time request reductions, propagation, event timing, rates and
   relationship summaries for masked graph queries. Install the
