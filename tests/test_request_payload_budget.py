@@ -183,3 +183,26 @@ def test_direct_text_coverage_preserves_actual_reduction_width():
     assert mixed.shape == numeric.shape
     assert any(k.endswith("_uniq") for k in mixed)
     assert not any(k.endswith("_uniq") for k in numeric)
+
+
+def test_population_deviation_preserves_null_and_tiny_variation():
+    import duckdb
+    import numpy as np
+    from graphreduce.request_graph import _population_sd
+
+    with duckdb.connect() as con:
+        con.execute("set threads=4")
+        rows = con.execute(
+            f"""
+            SELECT {_population_sd("v")} FROM (
+                SELECT i % 3 AS k,
+                       CASE WHEN i % 3 = 0 THEN NULL
+                            WHEN i % 3 = 1 THEN 0.0000037::DOUBLE
+                            ELSE (i % 2) * 1e-20 END AS v
+                FROM range(900000) t(i)
+            ) GROUP BY k ORDER BY k
+            """
+        ).fetchall()
+    assert rows[0][0] is None
+    assert rows[1][0] == 0.0
+    np.testing.assert_allclose(rows[2][0], 5e-21, atol=0, rtol=1e-9)

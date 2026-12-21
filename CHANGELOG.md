@@ -13,6 +13,8 @@ the corresponding GitHub Release.
   exclude a whole informative role, share the available slots across roles
   while retaining selected keys. Newly selected text fields use distinct
   counts and rates in place of positive length counts and rates.
+- Return an exact zero standard deviation for constant payload groups.
+  Parallel reductions preserve null groups and small nonzero differences.
 
 ## [1.10.21] - 2026-12-14
 

@@ -21,6 +21,14 @@ def col(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def _population_sd(value):
+    """Parallel variance merges can perturb constants. Preserve NULL and real spreads."""
+    return (
+        f"CASE WHEN min({value})=max({value}) THEN 0.0 "
+        f"ELSE stddev_pop({value}) END"
+    )
+
+
 @dataclass
 class Relation:
     node: str
@@ -342,10 +350,7 @@ class RequestGraph:
                 first="max(age)",
                 span="max(age)-min(age)",
                 age_avg="avg(age)",
-                # Merging parallel variance states can assign different tiny
-                # positive spreads to groups of identical timestamps. Keep
-                # true zero exact without clipping any nonconstant groups.
-                age_sd="CASE WHEN min(age)=max(age) THEN 0.0 ELSE stddev_pop(age) END",
+                age_sd=_population_sd("age"),
                 days="count(distinct floor(age))",
                 hours="count(distinct floor(age*24))",
                 times="count(distinct age)",
@@ -391,7 +396,9 @@ class RequestGraph:
                 else:
                     continue
                 for func in ("avg", "max", "min", "stddev_pop", "sum", "count"):
-                    aggs[f"{key}_{func}"] = f"{func}({key})"
+                    aggs[f"{key}_{func}"] = (
+                        _population_sd(key) if func == "stddev_pop" else f"{func}({key})"
+                    )
                 # Newly admitted text uses distinct count and rate in place
                 # of positive length count and rate. Keep the numeric width.
                 if not text or name in original:
