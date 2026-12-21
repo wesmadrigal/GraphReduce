@@ -7,12 +7,13 @@ multiplicity, and means are reduced at each intermediate parent separately.
 """
 
 from collections import defaultdict
+from copy import copy
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
 import pyarrow as pa
 
-from .request_graph import col, limit_payload
+from .request_graph import DAY, _population_sd, col, limit_payload
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class Budget:
     max_histories: int = 12
     peer_labels: bool = True
     all_reductions: bool = False
+    profile_routes: bool = False
+    neighbor_change: bool = False
 
     @property
     def functions(self):
@@ -120,6 +123,62 @@ def shared_paths(metadata, root, *, maximum_depth, maximum_table_occurrences):
     return tuple(result)
 
 
+def _covered_paths(g, paths, budget):
+    """Resolve the contested depth on a bounded sample of mature origins.
+
+    A min-hash of neighbors per request discounts paths reaching the same
+    objects through different links. All joins use the normal as-of guards.
+    Never break a tie at the width boundary with a schema identifier.
+    """
+    depth = len(paths[budget.max_paths - 1])
+    chosen = [path for path in paths if len(path) < depth]
+    candidates = [path for path in paths if len(path) == depth]
+    if len(chosen) + len(candidates) == budget.max_paths:
+        return chosen + candidates
+
+    sample = g.route_sample(512)
+    if not len(sample):
+        return chosen
+    g.build(g.root)
+    g.con.register("kr_route_sample", sample)
+    profiles = {}
+    try:
+        for path in candidates:
+            query, _ = membership(
+                g, {"path": path, "terminal": path[-1][1]}, screen=True
+            )
+            rows = g.sql(f"""SELECT rid,cut,count(distinct obj),sum(mass),
+                             min(hash(obj)) FROM ({query}) GROUP BY rid,cut
+                             ORDER BY rid""").fetchall()
+            if rows:
+                profiles[path] = rows
+    finally:
+        g.con.unregister("kr_route_sample")
+    seen = set()
+    while profiles and len(chosen) < budget.max_paths:
+
+        def rank(path):
+            data = profiles[path]
+            terminal = path[-1][1]
+            fresh = sum((terminal, r, h) not in seen for r, _, _, _, h in data)
+            coverage = len(data) * len({cut for _, cut, _, _, _ in data})
+            diversity = sum(min(n, 16) for _, _, n, _, _ in data)
+            work = sum(mass for _, _, _, mass, _ in data)
+            # Diminishing return from fan-out, discounted for join volume.
+            score = coverage * (fresh + 1) * diversity / (len(data) + work)
+            return score, data
+
+        ranks = {p: rank(p) for p in profiles}
+        best = max(ranks.values())
+        group = [p for p in profiles if ranks[p] == best]
+        if len(chosen) + len(group) > budget.max_paths:
+            break
+        for p in group:
+            chosen.append(p)
+            seen.update((p[-1][1], r, h) for r, _, _, _, h in profiles.pop(p))
+    return chosen
+
+
 def routes(g, budget):
     metadata = {r.name: dict(pkey=r.pk, foreign=r.parents) for r in g.db.values()}
     eligible = shared_paths(
@@ -129,6 +188,9 @@ def routes(g, budget):
         maximum_table_occurrences=budget.max_occurrences,
     )
     paths = sorted(eligible, key=lambda path: (len(path), path))
+    count = len(paths)
+    if budget.profile_routes and count > budget.max_paths:
+        paths = _covered_paths(g, paths, budget)
     result = []
     for i, path in enumerate(paths[: budget.max_paths]):
         terminal = path[-1][1]
@@ -151,7 +213,7 @@ def routes(g, budget):
                 histories=histories[: budget.max_histories],
             )
         )
-    return result, len(paths)
+    return result, count
 
 
 def label_spans(g):
@@ -164,7 +226,28 @@ def label_spans(g):
                  """
 
 
-def membership(g, route, *, historical=False, all_requests=False):
+def _change_pair(g, route):
+    """A shared interaction row must identify *both* endpoints and a date."""
+    path = route["path"]
+    if len(path) == 2 and path[0][4]:
+        pair = path[0][1], path[1][2]
+        if pair in route["histories"] and g.db[pair[0]].clock:
+            return pair
+    return None
+
+
+def _windows(g, pair, alias, cut):
+    event = f"epoch_ns({alias}.{col(g.db[pair[0]].clock)})"
+    span = int(g.days * DAY)
+    return [
+        f"count(*) FILTER (WHERE {event}>={cut}-{span}) AS recent_n",
+        f"count(*) FILTER (WHERE {event}>={cut}-{2 * span} AND {event}<{cut}-{span}) AS prior_n",
+    ]
+
+
+def membership(
+    g, route, *, historical=False, all_requests=False, screen=False, change=None
+):
     """One row per request, intermediate parent and neighbor, with exact weight."""
     path = route["path"]
     joins = []
@@ -191,7 +274,11 @@ def membership(g, route, *, historical=False, all_requests=False):
     if route["terminal"] == g.root.name:
         predicate += f" AND {obj}<>q.entity"
     keys = ["q.rid", "q.cut", f"{obj} AS obj", *scopes]
+    if change:
+        keys.extend(_windows(g, change, "a1", "q.cut"))
     requests = "requests_input q" if all_requests else "q"
+    if screen:
+        requests = "kr_route_sample q"
     if historical:
         # Historical memberships refer to the original training rid. A paired
         # forecast need not be emitted for the entity providing the label.
@@ -234,6 +321,34 @@ class Propagation:
         self._lineage = {}
         self._paths = []
         self._candidate_count = 0
+        self._needed = None
+
+    def change_columns(self, fields):
+        return [
+            c
+            for c in fields
+            if self._lineage.get(c, {}).get("reduction", "").startswith("change_")
+        ]
+
+    def restrict(self, used, feature_plan=None, *, lineage=None):
+        """Keep original route ids and origins. Never re-rank during refit."""
+        if self._schema is None:
+            raise ValueError("Fit the propagation plan before projecting it")
+        used = frozenset(used)
+        columns = self._lineage if lineage is None else lineage
+        ids = {s["route"] for k, s in columns.items() if k in used}
+        if feature_plan:
+            ids.update(feature_plan.routes)
+        if not ids:
+            return None
+        result = copy(self)
+        result._paths = [r for r in self._paths if r["id"] in ids]
+        result._lineage = columns.copy()
+        result._needed = used
+        return result
+
+    def _needs(self, prefix):
+        return self._needed is None or any(c.startswith(prefix) for c in self._needed)
 
     def describe(self):
         return dict(
@@ -254,11 +369,13 @@ class Propagation:
         elif current != self._schema:
             raise ValueError("Snapshot schema changed after propagation planning")
 
-    def _history(self, g, table, key, slot):
+    def _history(self, g, table, key, slot, *, change=False):
         """Group the complete visible history, including entities outside q."""
         g.build(table)
         fields = payload(table, self.budget.max_fields)
         expressions = ["count(*) AS n"]
+        if change:
+            expressions.extend(_windows(g, (table.name, key), "a", "k.cut"))
         info = [(table.name, key, None, "count")]
         functions = ["avg"]
         for field in fields:
@@ -275,7 +392,24 @@ class Propagation:
                   AND a.__kr_ready<k.cut GROUP BY k.cut,k.obj""")
         return alias, info, functions
 
-    def _context(self, g, route, scopes, cache):
+    def _changes(self, i, pair, alias, support):
+        # One row per distinct neighbor on this two-hop path. Subtract *all*
+        # focal links. No earlier external history means unknown, not flat.
+        names = [f"prop{i}_change_{key}" for key in ("support", "mean", "sd")]
+        for name in names:
+            self._lineage[name] = dict(
+                route=i, origin=pair, reduction=name.split("_", 1)[1]
+            )
+        return f"""SELECT rid,count(*) AS {support},count(delta) AS {names[0]},
+                     avg(delta) AS {names[1]}, {_population_sd("delta")} AS {names[2]}
+                   FROM (
+                     SELECT m.rid, CASE WHEN h.n-m.mass>h.recent_n-m.recent_n THEN
+                       ln(1+h.recent_n-m.recent_n)-ln(1+h.prior_n-m.prior_n)
+                     END AS delta
+                     FROM kr_m{i} m JOIN {alias} h USING(cut,obj)
+                   ) t GROUP BY rid"""
+
+    def _context(self, g, route, scopes, cache, change=None):
         number = route["id"]
         table = g.db[route["terminal"]]
         expressions = []
@@ -321,6 +455,17 @@ class Propagation:
         counts = (
             f"SELECT rid,count(distinct obj) AS {support} FROM {members} GROUP BY rid"
         )
+        if change:
+            counts = self._changes(number, change, cache[change][0], support)
+        if self._needed is not None:
+            selected = [
+                (n, e, r)
+                for n, e, r in zip(names, expressions, reductions, strict=True)
+                if n in self._needed
+            ]
+            names, expressions, reductions = (
+                zip(*selected) if selected else ([], [], [])
+            )
         if expressions:
             select = [f"{expr} AS {name}" for expr, name in zip(expressions, names)]
             raw = f"SELECT m.*,{','.join(select)} FROM {members} m {' '.join(joins)}"
@@ -328,7 +473,15 @@ class Propagation:
             counts = f"SELECT * FROM ({counts}) c JOIN ({pooled}) p USING(rid)"
         frame = g.frame(counts)
         frame[support] = frame[support].fillna(0)
-        return frame
+        if change:
+            key = f"prop{number}_change_support"
+            frame[key] = frame[key].fillna(0)
+        return self._project(frame)
+
+    def _project(self, frame):
+        if self._needed is None:
+            return frame
+        return frame[[c for c in frame if c in self._needed]]
 
     def _peers(self, g, route):
         # The label's link is frozen at its original forecast time. A label
@@ -360,7 +513,7 @@ class Propagation:
         frame = g.frame(query).add_prefix(f"labels_peer{i}_")
         for k in frame:
             self._lineage[k] = dict(route=i, reduction="mature_labels_excluding_self")
-        return frame
+        return self._project(frame)
 
     def frames(self, g):
         self._plan(g)
@@ -369,7 +522,8 @@ class Propagation:
             by_terminal[route["terminal"]].append(route)
         if not by_terminal:
             return
-        if self.budget.peer_labels:
+        peers = self.budget.peer_labels and self._needs("labels_peer")
+        if peers:
             # Choose the latest *available* label per entity. A tie on release
             # time uses the newer original request. Do this once for all routes.
             g.sql(f"""CREATE TEMP TABLE kr_active AS
@@ -382,9 +536,21 @@ class Propagation:
                 try:
                     g.build(g.db[terminal])
                     scopes = {}
+                    changes = {}
+                    contexts = set()
                     for route in group:
                         i = route["id"]
-                        statement, scopes[i] = membership(g, route)
+                        if self._needs(f"prop{i}_") or (
+                            g.feature_plan and i in g.feature_plan.routes
+                        ):
+                            contexts.add(i)
+                        if self.budget.neighbor_change and self._needs(
+                            f"prop{i}_change_"
+                        ):
+                            changes[i] = _change_pair(g, route)
+                        statement, scopes[i] = membership(
+                            g, route, change=changes.get(i)
+                        )
                         g.sql(f"CREATE TEMP TABLE kr_m{i} AS {statement}")
                         created.append(f"kr_m{i}")
                     keys = " UNION ALL ".join(
@@ -396,16 +562,27 @@ class Propagation:
                     created.append("kr_keys")
                     cache = {}
                     for route in group:
+                        if route["id"] not in contexts:
+                            continue
                         for pair in route["histories"]:
                             if pair not in cache:
                                 cache[pair] = self._history(
-                                    g, g.db[pair[0]], pair[1], len(cache)
+                                    g,
+                                    g.db[pair[0]],
+                                    pair[1],
+                                    len(cache),
+                                    change=pair in changes.values(),
                                 )
                                 created.append(cache[pair][0])
                     for route in group:
                         i = route["id"]
-                        yield g.compact(self._context(g, route, scopes[i], cache))
-                        if self.budget.peer_labels:
+                        if i in contexts:
+                            yield g.compact(
+                                self._context(
+                                    g, route, scopes[i], cache, changes.get(i)
+                                )
+                            )
+                        if peers and self._needs(f"labels_peer{i}_"):
                             yield g.compact(self._peers(g, route))
                 finally:
                     for name in reversed(created):
@@ -422,5 +599,5 @@ class Propagation:
                     flush=True,
                 )
         finally:
-            if self.budget.peer_labels:
+            if peers:
                 g.sql("DROP TABLE kr_active")

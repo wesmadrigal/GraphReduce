@@ -63,5 +63,32 @@ to preserve requests with no visible observations.
   graph caller supplies released labels and their availability times.
   Sampling output requests must preserve this complete history.
 
+## Optional path profiling and neighbor activity
+
+The default propagation plan retains the existing depth and width limits.
+With `Propagation(profile_routes=True)`, the graph adapter supplies
+`route_sample(limit)`, returning up to 512 distinct training requests with
+`rid`, `entity` and a nanosecond `cut`. Use only mature origins on the inner
+snapshot. Shorter paths retain priority. When paths at the limiting depth
+compete for slots, the planner measures request and date coverage, bounded
+neighbor diversity and link volume. A minimum hash per request discounts
+overlapping neighborhoods. If an indistinguishable group straddles the
+remaining limit, the plan leaves those slots empty. A renamed table can
+still change the order of the selected paths or their numeric IDs.
+
+With `neighbor_change=True`, a dated event linking a source entity to a
+neighbor can reuse the existing membership and history counts. For each
+distinct neighbor, remove all events belonging to the focal entity. Count
+the remaining events in the two adjacent forecast-length windows ending
+at the cutoff. Include a neighbor only when at least one external event
+predates the recent window. Aggregate the mean and population standard
+deviation of `log(1 + recent) - log(1 + previous)` and report the number
+of supported neighbors. Zero support leaves both statistics missing.
+
+After feature selection, `plan.restrict(used, feature_plan)` projects the
+original plan onto the needed paths. Pass the restricted adaptive feature
+plan when using additional projections. An empty projection returns `None`.
+Refits keep the original route IDs and skip unused label and event paths.
+
 See `tests/test_request_reduction.py`, `tests/test_request_payload_budget.py`
 and `tests/test_request_time.py` for cutoff, schema and field-budget checks.

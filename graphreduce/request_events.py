@@ -142,11 +142,14 @@ def make_plan(g, limits=Limits()):
     return dict(tables=tables, limits=vars(limits))
 
 
-def features(g, plan):
+def features(g, plan, *, columns=None):
     """Summarize ordered dates, distributions, category identity and event support."""
     output = []
     for idx, (r, fk) in enumerate(direct_paths(g)):
-        if not r.clock:
+        prefix = f"event{idx}_"
+        if not r.clock or (
+            columns is not None and not any(c.startswith(prefix) for c in columns)
+        ):
             continue
         g.build(r)
         p = plan["tables"][r.name]
@@ -210,7 +213,9 @@ def features(g, plan):
             )
             parts.append(g.con.execute(limited, params).fetchdf())
         frame = pd.concat(parts).set_index("rid").reindex(range(g.n))
-        output.append(frame.add_prefix(f"event{idx}_"))
+        if columns is not None:
+            frame = frame[[c for c in frame if prefix + c in columns]]
+        output.append(frame.add_prefix(prefix))
     return combine(g, output)
 
 
