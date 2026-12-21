@@ -33,6 +33,71 @@ def pool_messages(
     return pooled.replace([np.inf, -np.inf], np.nan)
 
 
+def pool_indexed_messages(
+    rows: pd.DataFrame,
+    values: pd.DataFrame,
+    roots: pd.Index,
+    *,
+    batch_size: int = 8192,
+) -> pd.DataFrame:
+    """Pool shared messages without expanding every payload for every link.
+
+    rows maps __example_id to __message_id, an index label in values. A
+    message may represent an object at a particular cutoff. The caller must
+    use distinct labels for versions visible at different cutoffs. Both IDs
+    route records only. Repeated links retain their original multiplicity.
+
+    The ordinary pool_messages function owns reductions and missing values.
+    Only one batch of roots and their selected messages is expanded at once.
+    """
+    if not isinstance(batch_size, (int, np.integer)) or batch_size < 1:
+        raise ValueError("Positive root batch size required")
+    if (
+        not {"__example_id", "__message_id"}.issubset(rows)
+        or not rows.columns.is_unique
+    ):
+        raise ValueError("Expected unique example and message routing columns")
+    if not roots.is_unique or roots.hasnans:
+        raise ValueError("Expected distinct non-null root IDs")
+    if not values.index.is_unique or values.index.hasnans:
+        raise ValueError("Expected distinct non-null message IDs")
+    if (
+        not values.columns.is_unique
+        or not len(values.columns)
+        or {"__example_id", "__message_id"}.intersection(values.columns)
+    ):
+        raise ValueError("Expected nonempty unique payload columns without routing IDs")
+    root_ids = roots.get_indexer(rows["__example_id"])
+    message_ids = values.index.get_indexer(rows["__message_id"])
+    if (root_ids < 0).any() or (message_ids < 0).any():
+        raise ValueError("Unresolved root or message ID")
+    if not len(rows):
+        return pool_messages(rows, values.iloc[:0], roots)
+    if (root_ids[1:] < root_ids[:-1]).any():
+        order = np.argsort(root_ids, kind="stable")
+        root_ids, message_ids = root_ids[order], message_ids[order]
+    blocks = []
+    for start in range(0, len(roots), batch_size):
+        end = min(start + batch_size, len(roots))
+        lo, hi = np.searchsorted(root_ids, [start, end])
+        keys = pd.DataFrame({"__example_id": roots.take(root_ids[lo:hi])})
+        blocks.append(
+            pool_messages(keys, values.iloc[message_ids[lo:hi]], roots[start:end])
+        )
+    result = pd.concat(blocks)
+    result.index = roots
+    return result
+
+
+def _message_source(frame: pd.DataFrame):
+    """Keep real string columns for DuckDB versions without pandas 3 str support."""
+    if any(str(dtype) == "str" for dtype in frame.dtypes):
+        import pyarrow as pa
+
+        return pa.Table.from_pandas(frame, preserve_index=False)
+    return frame
+
+
 def extract_path(
     examples,
     tables,
@@ -91,14 +156,14 @@ def extract_path(
     try:
         ex = examples[[entity_key, timestamp]].copy()
         ex["__example_id"] = examples.index
-        con.register("examples", ex)
+        con.register("examples", _message_source(ex))
         for index, name in enumerate((root_name, *path)):
             frame = tables[name].source
             if not isinstance(frame, pd.DataFrame):
                 raise TypeError(
                     "extract_path currently requires DataFrame table sources"
                 )
-            con.register(f"table_{index}", frame)
+            con.register(f"table_{index}", _message_source(frame))
         root = tables[root_name]
         if len(parts(root.key)) != 1:
             raise ValueError(

@@ -250,6 +250,7 @@ class GraphReduce(nx.DiGraph):
         # Optional graph-wide overrides for node auto-feature settings.
         feature_families: typing.Optional[typing.Sequence[str]] = None,
         base_distribution_features: typing.Optional[bool] = None,
+        base_rate_features: typing.Optional[bool] = None,
         feature_family_max_columns: typing.Optional[int] = None,
         feature_family_max_features_per_column: typing.Optional[int] = None,
         feature_propagation_max_functions_per_column: typing.Optional[int] = None,
@@ -302,6 +303,7 @@ class GraphReduce(nx.DiGraph):
             train: bool whether the graph is being built for training. If false, date-node joins are skipped.
             sample_size: optional root row limit; retain matching descendants recursively.
             feature_families: optional graph-wide override for node SQL auto-feature families
+            base_rate_features: enable bounded exposure-normalized SQL base aggregates
             feature_family_max_columns: optional graph-wide source-column / condition budget for feature families
             feature_family_max_features_per_column: optional graph-wide cap on derived features emitted by each selected source column within a family
             feature_propagation_max_functions_per_column: optional graph-wide cap on aggregate functions emitted when an already-derived feature propagates through another reduction
@@ -382,6 +384,7 @@ class GraphReduce(nx.DiGraph):
             else max(0, int(feature_propagation_max_functions_per_column))
         )
         self.base_distribution_features = base_distribution_features
+        self.base_rate_features = base_rate_features
         self.ts_periods = None if ts_periods is None else list(ts_periods)
         self.state_lags = (
             None
@@ -436,6 +439,7 @@ class GraphReduce(nx.DiGraph):
             for name, value in {
                 "feature_families": self.feature_families,
                 "base_distribution_features": self.base_distribution_features,
+                "base_rate_features": self.base_rate_features,
                 "feature_family_max_columns": self.feature_family_max_columns,
                 "feature_family_max_features_per_column": self.feature_family_max_features_per_column,
                 "feature_propagation_max_functions_per_column": self.feature_propagation_max_functions_per_column,
@@ -562,6 +566,7 @@ class GraphReduce(nx.DiGraph):
             "date_filters_on_agg": self.date_filters_on_agg,
             "feature_families": self.feature_families,
             "base_distribution_features": self.base_distribution_features,
+            "base_rate_features": self.base_rate_features,
             "feature_family_max_columns": self.feature_family_max_columns,
             "feature_family_max_features_per_column": self.feature_family_max_features_per_column,
             "feature_propagation_max_functions_per_column": self.feature_propagation_max_functions_per_column,
@@ -929,6 +934,31 @@ class GraphReduce(nx.DiGraph):
         attributes in `attrs`
         """
         compute_period_days = self.compute_period_days()
+        rate_keys = set()
+        if self.base_rate_features or any(
+            getattr(n, "base_rate_features", False) for n in self.nodes()
+        ):
+            # Direct joins carry prefixed structural columns onto other nodes.
+            for n in self.nodes():
+                for key in (
+                    n.pk,
+                    n.date_key,
+                    n.label_field,
+                    self.label_field,
+                    *n.context_keys,
+                ):
+                    if key:
+                        rate_keys.update(n.colabbrs(key))
+                if n.feature_manifest:
+                    rate_keys.update(
+                        n.colabbr(c.name)
+                        for c in n.feature_manifest.columns
+                        if not c.model_feature
+                    )
+            for parent, child, keys in self.edges(data="keys"):
+                if keys:
+                    rate_keys.update(parent.colabbrs(keys["parent_key"]))
+                    rate_keys.update(child.colabbrs(keys["relation_key"]))
         for node in self.nodes():
             logger.info(f"hydrating attributes for {node.__class__.__name__}")
             for attr in attrs:
@@ -947,6 +977,8 @@ class GraphReduce(nx.DiGraph):
                 setattr(node, attr, copy.deepcopy(value))
 
             node._is_graph_parent = node is self.parent_node
+            if getattr(node, "base_rate_features", False):
+                node._rate_structural = rate_keys
             periods = list(getattr(node, "ts_periods", []) or [])
             if compute_period_days > 365 and compute_period_days not in periods:
                 periods.append(compute_period_days)

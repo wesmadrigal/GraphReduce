@@ -16,6 +16,7 @@ pyvis>=0.3.1
 setuptools>=65.5.1
 structlog>=23.1.0
 pytest>=8.0.2
+sqlglot==27.29.0
 pydantic
 pytorch_frame
 pyiceberg==0.8.1
